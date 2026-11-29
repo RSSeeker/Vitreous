@@ -656,6 +656,7 @@ enum {
     W_TOGGLE,
     W_SHAPE0, W_SHAPE1, W_SHAPE2,
     W_BG0, W_BG1, W_BG2,
+    W_MODE0, W_MODE1,
     W_SLIDER0, W_SLIDER1, W_SLIDER2, W_SLIDER3,
 };
 
@@ -677,13 +678,19 @@ typedef struct {
 
     int shape;
     int bgKind;
+    int mode;
     int collapsed;
+    int blurDirty;
 
     float refract, disp, frost, jelly;
 
     struct {
         float x, y, vx, vy, pvx, pvy, scale, scaleV;
+        float e1, e2, ev1, ev2;
+        float glow, glowAge, light;
+        int pressed;
     } st;
+    float minv[4];
 
     struct {
         int dragging;
@@ -722,6 +729,7 @@ static App g;
 /* 无人值守交互测试 */
 static int g_testClick, g_tcX, g_tcY;
 static int g_testDrag, g_tdX0, g_tdY0, g_tdX1, g_tdY1;
+static int g_testHold;
 
 /* 物理数组 */
 static float g_theta[N_NODES];
@@ -739,6 +747,8 @@ static int g_hintW = 0, g_hintH = 0, g_hintPad = 4;
 typedef struct {
     float sheetX, sheetY, sheetW, sheetH;
     RectF toggle;
+    RectF modeSeg;
+    RectF modeCell[2];
     RectF seg[2];
     RectF cells[2][3];
     RectF slCell[4];
@@ -749,9 +759,10 @@ static Layout L;
 
 /* GL 对象 */
 static GLuint g_glassProg = 0, g_sheetProg = 0, g_spriteProg = 0, g_blurProg = 0;
-static GLint g_uBg, g_uRes, g_uCenter, g_uR, g_uRefract, g_uDisp, g_uFrost, g_uEdge, g_uDpr, g_uOverlay;
-static GLint g_uBlur, g_uFrostMix;
-static GLint g_bTex, g_bRes, g_bStep, g_bSigma;
+static GLint g_uBg, g_uRes, g_uCenter, g_uR, g_uRefract, g_uDisp, g_uEdge, g_uDpr, g_uOverlay;
+static GLint g_uUseBlur, g_uMode, g_uZoom, g_uGlow, g_uGlowR, g_uLightAng, g_uLift, g_uMinv, g_uTouch, g_uBlur;
+static GLint g_uBlur;
+static GLint g_bSrc, g_bOutRes, g_bDir, g_bSigma;
 static GLuint g_blurTex[2] = { 0, 0 }, g_blurFbo[2] = { 0, 0 };
 static int g_blurW[2] = { 0, 0 }, g_blurH[2] = { 0, 0 };
 static GLint g_sScene, g_sUi, g_sRes, g_sRect, g_sRadius, g_sDpr, g_sOverlay;
@@ -763,7 +774,11 @@ static GLuint g_outTex = 0, g_outFbo = 0;
 static int g_outW = 0, g_outH = 0;
 
 /* 提示文字 */
-static const wchar_t *HINT_TEXT = L"Drag the glass \u2014 fling it into the walls";
+static const wchar_t *hint_text(void)
+{
+    return g.mode ? L"Press to lift and glow \u2014 drag to stretch, walls squash"
+                  : L"Drag the glass \u2014 fling it into the walls";
+}
 
 /* ========================================================================== */
 /*  GL 函数加载                                                                */
@@ -803,6 +818,7 @@ static const wchar_t *HINT_TEXT = L"Drag the glass \u2014 fling it into the wall
     X(PFNGLUNIFORM1IPROC, glUniform1i) \
     X(PFNGLUNIFORM2FPROC, glUniform2f) \
     X(PFNGLUNIFORM4FPROC, glUniform4f) \
+    X(PFNGLUNIFORMMATRIX2FVPROC, glUniformMatrix2fv) \
     X(PFNGLUSEPROGRAMPROC, glUseProgram) \
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)
 
@@ -837,15 +853,14 @@ static const char *GLASS_VS =
 
 static const char *GLASS_FS =
     "#version 330 core\n"
+    "uniform sampler2D uBg, uBlur;\n"
+    "uniform vec2 uRes, uCenter;\n"
+    "uniform float uR[48];\n"
+    "uniform float uRefract, uDisp, uEdge, uDpr, uUseBlur, uMode, uZoom, uGlow, uGlowR, uLightAng, uLift;\n"
+    "uniform mat2 uMinv;\n"
+    "uniform vec2 uTouch;\n"
+    "uniform float uOverlay;\n"
     "out vec4 outColor;\n"
-    "uniform sampler2D uBg;\n"
-    "uniform sampler2D uBlur;   // pre-blurred background (gaussian frost)\n"
-    "uniform float uFrostMix;\n"
-    "uniform vec2 uRes;      // canvas px\n"
-    "uniform vec2 uCenter;   // px, top-left origin\n"
-    "uniform float uR[48];   // radius per angle, px\n"
-    "uniform float uRefract, uDisp, uFrost, uEdge, uDpr;\n"
-    "uniform float uOverlay;   // 1 = alpha over live desktop\n"
     "const int N = 48;\n"
     "const float TAU = 6.28318530718;\n"
     "\n"
@@ -857,115 +872,119 @@ static const char *GLASS_FS =
     "  float p0 = uR[i0], p1 = uR[i1], p2 = uR[i2], p3 = uR[i3];\n"
     "  return 0.5 * ((2.0*p1) + (-p0+p2)*t + (2.0*p0-5.0*p1+4.0*p2-p3)*t*t + (-p0+3.0*p1-3.0*p2+p3)*t*t*t);\n"
     "}\n"
-    "// Signed distance + outward normal for a polar (star-shaped) outline.\n"
-    "// Uses dr/dtheta evaluated on the curve, so there is no singularity at the centre.\n"
     "float polarSD(vec2 p, out vec2 n){\n"
     "  float rho = length(p);\n"
     "  float a = atan(p.y, p.x);\n"
     "  float r = radiusAt(a);\n"
     "  float h = TAU / float(N) * 0.25;\n"
-    "  float dr = (radiusAt(a + h) - radiusAt(a - h)) / (2.0 * h);\n"
-    "  float q = dr / max(r, 1.0);\n"
+    "  float q = (radiusAt(a + h) - radiusAt(a - h)) / (2.0 * h) / max(r, 1.0);\n"
     "  vec2 er = rho > 1e-3 ? p / rho : vec2(1.0, 0.0);\n"
-    "  vec2 et = vec2(-er.y, er.x);\n"
-    "  vec2 g = er - q * et;\n"
+    "  vec2 g = er - q * vec2(-er.y, er.x);\n"
     "  float gl = length(g);\n"
     "  n = g / gl;\n"
     "  return (rho - r) / gl;\n"
     "}\n"
-    "\n"
-    "// frost: gaussian-blurred background is blended in by uFrostMix\n"
-    "vec3 sampleBg(vec2 px, float amount){\n"
-    "  vec3 sharp = texture(uBg, px / uRes).rgb;\n"
-    "  vec3 soft  = texture(uBlur, px / uRes).rgb;\n"
-    "  return mix(sharp, soft, amount);\n"
+    "float shapeSD(vec2 p, out vec2 n){\n"
+    "  vec2 nr;\n"
+    "  float d = polarSD(uMinv * p, nr);\n"
+    "  vec2 nw = uMinv * nr;\n"
+    "  float l = length(nw);\n"
+    "  n = nw / l;\n"
+    "  return d / l;\n"
+    "}\n"
+    "vec3 src(vec2 px){\n"
+    "  vec2 uv = px / uRes;\n"
+    "  return uUseBlur > 0.5 ? texture(uBlur, uv).rgb : texture(uBg, uv).rgb;\n"
     "}\n"
     "\n"
     "void main(){\n"
     "  vec2 frag = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);\n"
     "  vec2 p = frag - uCenter;\n"
-    "\n"
     "  vec2 n;\n"
-    "  float d = polarSD(p, n);        // signed distance in px, n = outward normal\n"
+    "  float d = shapeSD(p, n);\n"
     "\n"
     "  vec3 bg = texture(uBg, frag / uRes).rgb;\n"
-    "\n"
-    "  // soft drop shadow, offset downward\n"
     "  vec2 nS;\n"
-    "  float ds = polarSD(p - vec2(0., 14.0*uDpr), nS);\n"
-    "  float shadow = (1.0 - smoothstep(-10.0*uDpr, 46.0*uDpr, ds)) * 0.32;\n"
+    "  float ds = shapeSD(p - vec2(0., (12.0 + 10.0 * uLift) * uDpr), nS);\n"
+    "  float shadow = (1.0 - smoothstep(-12.0*uDpr, (40.0 + 30.0*uLift)*uDpr, ds)) * mix(0.30, 0.22, uMode);\n"
     "  vec3 outside = bg * (1.0 - shadow);\n"
-    "\n"
     "  if (d > 2.0) {\n"
     "    if (uOverlay > 0.5) { outColor = vec4(0.0); return; }\n"
     "    outColor = vec4(outside, 1.0); return;\n"
     "  }\n"
     "\n"
-    "  // bevel profile: 0 at rim -> 1 deep inside\n"
     "  float t = clamp(-d / uEdge, 0.0, 1.0);\n"
     "  float rim = 1.0 - t;\n"
-    "  // circular bevel: flat centre, steep edge\n"
     "  float bend = 1.0 - sqrt(max(1.0 - rim*rim, 0.0));\n"
-    "  float mag = uRefract * uEdge * 1.15 * bend;\n"
+    "  float strength = mix(1.15, 1.9, uMode);\n"
+    "  float mag = uRefract * uEdge * strength * bend;\n"
     "\n"
-    "  // slight lens magnification in the middle\n"
-    "  vec2 base = uCenter + p * (1.0 - 0.08 * uRefract);\n"
+    "  vec2 base = uCenter + p / uZoom;\n"
     "  float k = uDisp * 0.45;\n"
     "  vec3 col;\n"
-    "  col.r = sampleBg(base - n * mag * (1.0 - k), uFrostMix).r;\n"
-    "  col.g = sampleBg(base - n * mag,             uFrostMix).g;\n"
-    "  col.b = sampleBg(base - n * mag * (1.0 + k), uFrostMix).b;\n"
+    "  col.r = src(base - n * mag * (1.0 - k)).r;\n"
+    "  col.g = src(base - n * mag).g;\n"
+    "  col.b = src(base - n * mag * (1.0 + k)).b;\n"
     "\n"
-    "  // glass body tint + frost lift\n"
-    "  col = mix(col, vec3(1.0), 0.035 + uFrost * 0.08);\n"
-    "  col *= 1.04;\n"
+    "  vec2 L = vec2(cos(uLightAng), sin(uLightAng));\n"
+    "  float ndl = dot(n, L);\n"
     "\n"
-    "  // lighting: key light top-left, weaker bounce bottom-right\n"
-    "  vec2 L = normalize(vec2(-0.55, -0.85));\n"
-    "  float edgeBand = pow(rim, 12.0);\n"
-    "  float spec = pow(max(dot(n, L), 0.0), 1.6) * edgeBand * 0.75\n"
-    "             + pow(max(dot(n, -L), 0.0), 1.6) * edgeBand * 0.3;\n"
-    "  float fres = pow(rim, 4.0) * 0.05;\n"
-    "  col += vec3(spec + fres);\n"
+    "  if (uMode < 0.5) {\n"
+    "    col = mix(col, vec3(1.0), 0.035 + uUseBlur * 0.06);\n"
+    "    col *= 1.04;\n"
+    "    float edgeBand = pow(rim, 12.0);\n"
+    "    col += pow(max(ndl, 0.0), 1.6) * edgeBand * 0.75 + pow(max(-ndl, 0.0), 1.6) * edgeBand * 0.3;\n"
+    "    col += pow(rim, 4.0) * 0.05;\n"
+    "  } else {\n"
+    "    float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "    col = mix(vec3(lum), col, 1.22);\n"
+    "    col = mix(col, vec3(1.0), 0.02 + 0.04 * uLift);\n"
+    "    float thin = pow(rim, 22.0);\n"
+    "    col += pow(max(ndl, 0.0), 2.0) * thin * 0.95;\n"
+    "    col += pow(max(-ndl, 0.0), 2.0) * thin * 0.45;\n"
+    "    float g = exp(-dot(p - uTouch, p - uTouch) / (uGlowR * uGlowR));\n"
+    "    col += vec3(1.0) * g * uGlow * 0.22;\n"
+    "    col += vec3(1.0) * pow(rim, 3.0) * uGlow * 0.08;\n"
+    "  }\n"
     "\n"
-    "  // crisp 1px rim line\n"
-    "  float line = 1.0 - smoothstep(0.0, 1.6*uDpr, abs(d + 0.8*uDpr));\n"
-    "  col += line * (0.18 + 0.35 * max(dot(n, L), 0.0));\n"
+    "  float line = 1.0 - smoothstep(0.0, 1.4*uDpr, abs(d + 0.7*uDpr));\n"
+    "  col += line * (mix(0.18, 0.12, uMode) + 0.35 * max(ndl, 0.0));\n"
     "\n"
     "  float alpha = clamp(0.5 - d, 0.0, 1.0);\n"
     "  if (uOverlay > 0.5) {\n"
-    "    float sa = (1.0 - smoothstep(-6.0*uDpr, 34.0*uDpr, ds)) * 0.30;\n"
+    "    float sa = (1.0 - smoothstep(-6.0*uDpr, 34.0*uDpr, ds)) * mix(0.30, 0.22, uMode);\n"
     "    float fa = alpha + sa * (1.0 - alpha);\n"
     "    vec3 fc = (col * alpha) / max(fa, 1e-4);\n"
     "    outColor = vec4(fc, fa);\n"
     "    return;\n"
     "  }\n"
-    "  outColor = vec4(mix(outside, col, alpha), 1.0);\n"
+    "  outColor = vec4(mix(outside, clamp(col, 0.0, 1.0), alpha), 1.0);\n"
     "}\n";
 
 /* 可分离高斯：玻璃磨砂用的背景预模糊，两遍 ping-pong */
 static const char *BLUR_FS =
     "#version 330 core\n"
+    "uniform sampler2D uSrc;\n"
+    "uniform vec2 uOutRes;\n"
+    "uniform vec2 uDir;\n"
+    "uniform float uSigma;\n"
     "out vec4 outColor;\n"
-    "uniform sampler2D uTex;\n"
-    "uniform vec2 uRes;\n"
-    "uniform vec2 uStep;    // tap offset, px, one axis\n"
-    "uniform float uSigma;  // gaussian sigma, px\n"
     "void main(){\n"
-    "  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);\n"
-    "  vec2 uv = p / uRes;\n"
-    "  vec2 d = uStep / uRes;\n"
-    "  float sig = max(uSigma, 0.5);\n"
-    "  vec3 acc = texture(uTex, uv).rgb;\n"
+    "  vec2 uv = gl_FragCoord.xy / uOutRes;\n"
+    "  float s2 = 2.0 * uSigma * uSigma;\n"
+    "  int R = int(ceil(uSigma * 3.0));\n"
+    "  vec3 sum = texture(uSrc, uv).rgb;\n"
     "  float wsum = 1.0;\n"
-    "  for (int i = 1; i <= 6; i++) {\n"
-    "    float x = float(i) * length(uStep);\n"
-    "    float w = exp(-(x*x) / (2.0*sig*sig));\n"
-    "    acc += (texture(uTex, uv + d*float(i)).rgb + texture(uTex, uv - d*float(i)).rgb) * w;\n"
-    "    wsum += 2.0*w;\n"
+    "  for (int i = 1; i <= 120; i++) {\n"
+    "    if (i > R) break;\n"
+    "    float x = float(i);\n"
+    "    float w = exp(-x * x / s2);\n"
+    "    sum += (texture(uSrc, uv + uDir * x).rgb + texture(uSrc, uv - uDir * x).rgb) * w;\n"
+    "    wsum += 2.0 * w;\n"
     "  }\n"
-    "  outColor = vec4(acc / wsum, 1.0);\n"
+    "  outColor = vec4(sum / wsum, 1.0);\n"
     "}\n";
+/* BLUR_FS over */
 
 /* 面板：24px 背景模糊 + saturate(1.4) + 深色底 + 边框 + UI 纹理 */
 static const char *SHEET_FS =
@@ -1224,16 +1243,23 @@ static void gl_init_resources(void)
     g_uR = glGetUniformLocation(g_glassProg, "uR");
     g_uRefract = glGetUniformLocation(g_glassProg, "uRefract");
     g_uDisp = glGetUniformLocation(g_glassProg, "uDisp");
-    g_uFrost = glGetUniformLocation(g_glassProg, "uFrost");
     g_uEdge = glGetUniformLocation(g_glassProg, "uEdge");
     g_uDpr = glGetUniformLocation(g_glassProg, "uDpr");
     g_uOverlay = glGetUniformLocation(g_glassProg, "uOverlay");
     g_uBlur = glGetUniformLocation(g_glassProg, "uBlur");
-    g_uFrostMix = glGetUniformLocation(g_glassProg, "uFrostMix");
+    g_uUseBlur = glGetUniformLocation(g_glassProg, "uUseBlur");
+    g_uMode = glGetUniformLocation(g_glassProg, "uMode");
+    g_uZoom = glGetUniformLocation(g_glassProg, "uZoom");
+    g_uGlow = glGetUniformLocation(g_glassProg, "uGlow");
+    g_uGlowR = glGetUniformLocation(g_glassProg, "uGlowR");
+    g_uLightAng = glGetUniformLocation(g_glassProg, "uLightAng");
+    g_uLift = glGetUniformLocation(g_glassProg, "uLift");
+    g_uMinv = glGetUniformLocation(g_glassProg, "uMinv");
+    g_uTouch = glGetUniformLocation(g_glassProg, "uTouch");
 
-    g_bTex = glGetUniformLocation(g_blurProg, "uTex");
-    g_bRes = glGetUniformLocation(g_blurProg, "uRes");
-    g_bStep = glGetUniformLocation(g_blurProg, "uStep");
+    g_bSrc = glGetUniformLocation(g_blurProg, "uSrc");
+    g_bOutRes = glGetUniformLocation(g_blurProg, "uOutRes");
+    g_bDir = glGetUniformLocation(g_blurProg, "uDir");
     g_bSigma = glGetUniformLocation(g_blurProg, "uSigma");
 
     g_sScene = glGetUniformLocation(g_sheetProg, "uScene");
@@ -1252,9 +1278,8 @@ static void gl_init_resources(void)
     glUseProgram(g_glassProg);
     if (g_uBg >= 0) glUniform1i(g_uBg, 0);
     if (g_uBlur >= 0) glUniform1i(g_uBlur, 1);
-    if (g_uFrostMix >= 0) glUniform1f(g_uFrostMix, 0.0f);
     glUseProgram(g_blurProg);
-    if (g_bTex >= 0) glUniform1i(g_bTex, 0);
+    if (g_bSrc >= 0) glUniform1i(g_bSrc, 0);
     glUseProgram(g_sheetProg);
     if (g_sScene >= 0) glUniform1i(g_sScene, 0);
     if (g_sUi >= 0) glUniform1i(g_sUi, 1);
@@ -1514,6 +1539,7 @@ static void build_background(void)
         draw_poster(&g_bgCanvas, (float)g.W, (float)g.H, g.dpr);
 
     upload_bg();
+    g.blurDirty = 1;
     logf_("background rebuilt: kind=%d size=%dx%d\n", g.bgKind, g.W, g.H);
 }
 
@@ -1530,18 +1556,18 @@ static void build_hint(void)
     Canvas tmp;
 
     font_vmetrics(px, 500, 1, &asc, &desc, &hgt);
-    text_measure(HINT_TEXT, px, 500, 1, &w, &hgt);
+    text_measure(hint_text(), px, 500, 1, &w, &hgt);
     if (w < 1) w = 1;
 
     canvas_init(&tmp, w + pad * 2, hgt + pad * 2, g.hdc);
     canvas_clear(&tmp, 0);
 
     /* text-shadow: 0 1px 8px rgba(0,0,0,.5) */
-    text_draw(&tmp, HINT_TEXT, (float)pad, (float)pad + (float)asc + 1.0f * g.dpr,
+    text_draw(&tmp, hint_text(), (float)pad, (float)pad + (float)asc + 1.0f * g.dpr,
               px, 500, 0, 0x000000, 0.5f, 1);
     canvas_blur_alpha(&tmp, blur);
 
-    text_draw(&tmp, HINT_TEXT, (float)pad, (float)pad + (float)asc,
+    text_draw(&tmp, hint_text(), (float)pad, (float)pad + (float)asc,
               px, 500, 0, 0xFFFFFF, 0.75f, 1);
 
     if (g_hintTex) {
@@ -1572,17 +1598,17 @@ static void layout_update(void)
     float S = g.dpr;
     float border = 1.0f * S;
     float padX = 14.0f * S, padTop = 12.0f * S, padBot = 14.0f * S, gap = 12.0f * S;
-    float headH = 26.0f * S;
+    float headH = 33.0f * S;
+    float segH = 33.0f * S;
+    float slCell = 36.0f * S;
     float contentW, totalW, contentH, h, bodyH = 0.0f;
 
-    /* 面板宽度 min(440px, 100% - 32px) 是内容盒宽度；外框还要加上
-       左右 padding 和 1px 边框。 */
     contentW = FMIN(440.0f * S, (float)g.W - 32.0f * S);
     if (contentW < 180.0f * S)
         contentW = FMAX(120.0f * S, (float)g.W - 32.0f * S);
 
     if (!g.collapsed)
-        bodyH = 35.0f * S + gap + (38.0f * S * 2.0f + 10.0f * S);
+        bodyH = segH + gap + (slCell * 2.0f + 10.0f * S);
 
     contentH = headH + (g.collapsed ? 0.0f : gap + bodyH);
     totalW = contentW + padX * 2.0f + border * 2.0f;
@@ -1594,9 +1620,24 @@ static void layout_update(void)
     L.sheetY = (float)g.H - 14.0f * S - h;
 
     L.toggle.w = 66.0f * S;
-    L.toggle.h = 22.0f * S;
+    L.toggle.h = 24.0f * S;
     L.toggle.x = L.sheetX + border + padX + contentW - L.toggle.w;
     L.toggle.y = L.sheetY + border + padTop + (headH - L.toggle.h) * 0.5f;
+
+    L.modeSeg.x = L.sheetX + border + padX;
+    L.modeSeg.y = L.sheetY + border + padTop;
+    L.modeSeg.w = contentW - L.toggle.w - 8.0f * S;
+    L.modeSeg.h = headH;
+
+    {
+        float bw = (L.modeSeg.w - 6.0f * S - 2.0f * S) * 0.5f;
+        for (int k = 0; k < 2; k++) {
+            L.modeCell[k].x = L.modeSeg.x + 3.0f * S + (float)k * (bw + 2.0f * S);
+            L.modeCell[k].y = L.modeSeg.y + 3.0f * S;
+            L.modeCell[k].w = bw;
+            L.modeCell[k].h = headH - 6.0f * S;
+        }
+    }
 
     memset(L.seg, 0, sizeof(L.seg));
     memset(L.cells, 0, sizeof(L.cells));
@@ -1609,42 +1650,42 @@ static void layout_update(void)
         float segGap = 8.0f * S;
         float segW = (contentW - segGap) * 0.5f;
         float bw = (segW - 10.0f * S) / 3.0f;
-        float sy = rowY + 35.0f * S + gap;
+        float sy = rowY + segH + gap;
         float colGap = 16.0f * S;
         float colW = (contentW - colGap) * 0.5f;
 
         L.seg[0].x = cx;
         L.seg[0].y = rowY;
         L.seg[0].w = segW;
-        L.seg[0].h = 35.0f * S;
+        L.seg[0].h = segH;
 
         L.seg[1].x = cx + segW + segGap;
         L.seg[1].y = rowY;
         L.seg[1].w = segW;
-        L.seg[1].h = 35.0f * S;
+        L.seg[1].h = segH;
 
         for (int k = 0; k < 3; k++) {
             L.cells[0][k].x = L.seg[0].x + 3.0f * S + (float)k * (bw + 2.0f * S);
             L.cells[0][k].y = rowY + 3.0f * S;
             L.cells[0][k].w = bw;
-            L.cells[0][k].h = 29.0f * S;
+            L.cells[0][k].h = segH - 6.0f * S;
 
             L.cells[1][k].x = L.seg[1].x + 3.0f * S + (float)k * (bw + 2.0f * S);
             L.cells[1][k].y = rowY + 3.0f * S;
             L.cells[1][k].w = bw;
-            L.cells[1][k].h = 29.0f * S;
+            L.cells[1][k].h = segH - 6.0f * S;
         }
 
         for (int i = 0; i < 4; i++) {
             int row = i / 2, col = i % 2;
             float x = cx + (float)col * (colW + colGap);
-            float y = sy + (float)row * (38.0f * S + 10.0f * S);
+            float y = sy + (float)row * (slCell + 10.0f * S);
             L.slCell[i].x = x;
             L.slCell[i].y = y;
             L.slCell[i].w = colW;
-            L.slCell[i].h = 38.0f * S;
+            L.slCell[i].h = slCell;
             L.slTrack[i].x = x;
-            L.slTrack[i].y = y + 20.0f * S;
+            L.slTrack[i].y = y + 18.0f * S;
             L.slTrack[i].w = colW;
             L.slTrack[i].h = 18.0f * S;
         }
@@ -1680,23 +1721,38 @@ static float radius_at_js(float ang)
 static int blob_hit(float x, float y)
 {
     float dx = x - g.st.x, dy = y - g.st.y;
-    return hypotf(dx, dy) < radius_at_js(atan2f(dy, dx)) + 12.0f * g.dpr;
+    float qx = g.minv[0] * dx + g.minv[2] * dy;
+    float qy = g.minv[1] * dx + g.minv[3] * dy;
+    return hypotf(qx, qy) < radius_at_js(atan2f(qy, qx)) + 12.0f * g.dpr;
+}
+
+static void stretch_inv(float e1, float e2, float *out)
+{
+    float det = FMAX(1.0f - e1 * e1 - e2 * e2, 0.2f);
+    float k = 1.0f / sqrtf(det);
+    out[0] = (1.0f - e1) * k;
+    out[1] = -e2 * k;
+    out[2] = -e2 * k;
+    out[3] = (1.0f + e1) * k;
 }
 
 static void step_physics(float dt)
 {
+    int apple = g.mode;
     float m = 1.0f - expf(-dt * 10.0f);
     float ex = 0.0f, ey = 0.0f;
     float ax, ay, aLen, aMax = 60000.0f;
-    float K2, zeta, C2, couple, gain, speed, phi, stretch;
-    float Ks, Cs, sT, mean = 0.0f;
+    float K2, zeta, C2, speed, phi, mean = 0.0f;
+    float Ke, Ce, t1 = 0.0f, t2 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+    float Ks, Cs, lift;
 
     for (int i = 0; i < N_NODES; i++) g_r0[i] += (g_r0t[i] - g_r0[i]) * m;
 
     g.st.pvx = g.st.vx;
     g.st.pvy = g.st.vy;
     if (g.ptr.dragging) {
-        float K = 520.0f, C = 2.0f * sqrtf(K) * 0.8f;
+        float K = apple ? 700.0f : 520.0f;
+        float C = 2.0f * sqrtf(K) * 0.8f;
         g.st.vx += (K * (g.ptr.x + g.ptr.gx - g.st.x) - C * g.st.vx) * dt;
         g.st.vy += (K * (g.ptr.y + g.ptr.gy - g.st.y) - C * g.st.vy) * dt;
     } else {
@@ -1728,38 +1784,76 @@ static void step_physics(float dt)
         ax *= aMax / aLen;
         ay *= aMax / aLen;
     }
+    speed = hypotf(g.st.vx, g.st.vy) / g.dpr;
+    phi = atan2f(g.st.vy, g.st.vx);
 
     K2 = 260.0f + (1.0f - g.jelly) * 260.0f;
     zeta = 0.07f + (1.0f - g.jelly) * 0.45f;
     C2 = 2.0f * sqrtf(K2) * zeta;
-    couple = K2 * 0.9f;
-    gain = 0.0045f + g.jelly * 0.0035f;
 
-    speed = hypotf(g.st.vx, g.st.vy) / g.dpr;
-    phi = atan2f(g.st.vy, g.st.vx);
-    stretch = FMIN(speed / 2600.0f, 1.0f) * (0.12f + g.jelly * 0.12f);
-
-    for (int i = 0; i < N_NODES; i++) {
-        float c = cosf(g_theta[i]), s = sinf(g_theta[i]);
-        float target = stretch * cosf(2.0f * (g_theta[i] - phi));
-        float lap = g_off[(i + N_NODES - 1) % N_NODES] + g_off[(i + 1) % N_NODES] - 2.0f * g_off[i];
-        float inertia = -(ax * c + ay * s) * gain;
-        g_tmp[i] = K2 * (target - g_off[i]) - C2 * g_offV[i] + couple * lap + inertia;
+    if (!apple) {
+        float couple = K2 * 0.9f;
+        float gain = 0.0045f + g.jelly * 0.0035f;
+        float stretch = FMIN(speed / 2600.0f, 1.0f) * (0.12f + g.jelly * 0.12f);
+        for (int i = 0; i < N_NODES; i++) {
+            float c = cosf(g_theta[i]), s = sinf(g_theta[i]);
+            float target = stretch * cosf(2.0f * (g_theta[i] - phi));
+            float lap = g_off[(i + N_NODES - 1) % N_NODES] + g_off[(i + 1) % N_NODES] - 2.0f * g_off[i];
+            g_tmp[i] = K2 * (target - g_off[i]) - C2 * g_offV[i] + couple * lap
+                     - (ax * c + ay * s) * gain;
+        }
+    } else {
+        for (int i = 0; i < N_NODES; i++)
+            g_tmp[i] = -K2 * g_off[i] - 2.0f * C2 * g_offV[i];
     }
+
     for (int i = 0; i < N_NODES; i++) {
         g_offV[i] += g_tmp[i] * dt;
-        g_off[i] += g_offV[i] * dt;
-        g_off[i] = FMAX(-0.38f, FMIN(0.45f, g_off[i]));
+        g_off[i] = FMAX(-0.38f, FMIN(0.45f, g_off[i] + g_offV[i] * dt));
         mean += g_off[i];
     }
     mean /= (float)N_NODES;
     for (int i = 0; i < N_NODES; i++) g_off[i] -= mean;
 
+    Ke = 320.0f + (1.0f - g.jelly) * 320.0f;
+    Ce = 2.0f * sqrtf(Ke) * (0.12f + (1.0f - g.jelly) * 0.45f);
+    if (apple) {
+        float amt = FMIN(speed / 2200.0f, 1.0f) * (0.14f + 0.16f * g.jelly);
+        float pv = hypotf(g.st.pvx, g.st.pvy);
+        t1 = amt * cosf(2.0f * phi);
+        t2 = amt * sinf(2.0f * phi);
+        if (pv > 1e-3f) {
+            float along = (ax * g.st.pvx + ay * g.st.pvy) / pv;
+            float psi = atan2f(ay, ax);
+            float gg = 0.010f * (0.6f + 0.8f * g.jelly);
+            f1 = gg * along * cosf(2.0f * psi);
+            f2 = gg * along * sinf(2.0f * psi);
+        }
+    }
+    g.st.ev1 += (Ke * (t1 - g.st.e1) - Ce * g.st.ev1 + f1) * dt;
+    g.st.ev2 += (Ke * (t2 - g.st.e2) - Ce * g.st.ev2 + f2) * dt;
+    g.st.e1 += g.st.ev1 * dt;
+    g.st.e2 += g.st.ev2 * dt;
+    {
+        float el = hypotf(g.st.e1, g.st.e2);
+        if (el > 0.42f) { g.st.e1 *= 0.42f / el; g.st.e2 *= 0.42f / el; }
+    }
+    stretch_inv(g.st.e1, g.st.e2, g.minv);
+
+    lift = apple ? 1.14f : 1.07f;
     Ks = 420.0f;
     Cs = 2.0f * sqrtf(Ks) * (0.16f + (1.0f - g.jelly) * 0.4f);
-    sT = g.ptr.dragging ? 1.07f : 1.0f;
-    g.st.scaleV += (Ks * (sT - g.st.scale) - Cs * g.st.scaleV) * dt;
+    g.st.scaleV += (Ks * ((g.st.pressed ? lift : 1.0f) - g.st.scale) - Cs * g.st.scaleV) * dt;
     g.st.scale += g.st.scaleV * dt;
+
+    g.st.glowAge += dt;
+    g.st.glow += ((g.st.pressed ? 1.0f : 0.0f) - g.st.glow) *
+                 (1.0f - expf(-dt * (g.st.pressed ? 14.0f : 3.0f)));
+
+    {
+        float lt = -2.1f + CLAMPF(g.st.vx / g.dpr * 0.00035f, -0.7f, 0.7f);
+        g.st.light += (lt - g.st.light) * (1.0f - expf(-dt * 6.0f));
+    }
 
     for (int i = 0; i < N_NODES; i++)
         g_radii[i] = g_r0[i] * g.st.scale * (1.0f + g_off[i]);
@@ -1772,6 +1866,8 @@ static void step_physics(float dt)
 static int hit_widget(float x, float y)
 {
     if (rect_contains(L.toggle, x, y)) return W_TOGGLE;
+    for (int k = 0; k < 2; k++)
+        if (rect_contains(L.modeCell[k], x, y)) return W_MODE0 + k;
     if (!g.collapsed) {
         for (int k = 0; k < 3; k++)
             if (rect_contains(L.cells[0][k], x, y)) return W_SHAPE0 + k;
@@ -1804,7 +1900,7 @@ static void ui_rebuild(void)
 {
     float S = g.dpr;
     int SW, SH;
-    int px13, px12, px11;
+    int px12, px11;
     float ox, oy;
     uint32_t ink = 0xEEF0F6, dim = 0x9AA0B4, accent = 0x5B9DFF;
 
@@ -1817,9 +1913,30 @@ static void ui_rebuild(void)
 
     ox = L.sheetX;
     oy = L.sheetY;
-    px13 = IMAX(1, (int)lroundf(13.0f * S));
     px12 = IMAX(1, (int)lroundf(12.0f * S));
     px11 = IMAX(1, (int)lroundf(11.0f * S));
+
+    /* 样式模式分段（头部） */
+    {
+        static const wchar_t *modeNames[2] = { L"Jelly", L"Apple" };
+        fill_round_rect(&g_uiCanvas,
+                        L.modeSeg.x - ox, L.modeSeg.y - oy,
+                        L.modeSeg.x + L.modeSeg.w - ox, L.modeSeg.y + L.modeSeg.h - oy,
+                        9.0f * S, 0xFFFFFF, 0.06f);
+        for (int k = 0; k < 2; k++) {
+            RectF r = L.modeCell[k];
+            int active = (g.mode == k);
+            if (active)
+                fill_round_rect(&g_uiCanvas, r.x - ox, r.y - oy, r.x + r.w - ox, r.y + r.h - oy,
+                                7.0f * S, accent, 1.0f);
+            else if (g.hover == W_MODE0 + k)
+                fill_round_rect(&g_uiCanvas, r.x - ox, r.y - oy, r.x + r.w - ox, r.y + r.h - oy,
+                                7.0f * S, 0xFFFFFF, 0.06f);
+            text_draw(&g_uiCanvas, modeNames[k], r.x + r.w * 0.5f - ox,
+                      mid_baseline(r.y + r.h * 0.5f - oy, px12, 600, 0),
+                      px12, 600, 1, active ? 0xFFFFFF : dim, 1.0f, 0);
+        }
+    }
 
     if (!g.collapsed) {
         /* 分段控件底 */
@@ -1897,7 +2014,7 @@ static void ui_rebuild(void)
         /* 滑块 */
         {
             static const wchar_t *slNames[4] = {
-                L"Refraction", L"Dispersion", L"Frost", L"Jelly"
+                L"Refraction", L"Dispersion", L"Blur", L"Jelly"
             };
             const wchar_t *names[4] = { slNames[0], slNames[1], slNames[2], slNames[3] };
             float *vals[4] = { &g.refract, &g.disp, &g.frost, &g.jelly };
@@ -1932,11 +2049,8 @@ static void ui_rebuild(void)
         }
     }
 
-    /* 标题 + 收起/展开 */
+    /* 收起/展开 */
     {
-        float headCy = L.sheetY + 13.0f * S + 13.0f * S - oy;
-        text_draw(&g_uiCanvas, L"Vitreous", L.sheetX + 15.0f * S - ox,
-                  mid_baseline(headCy, px13, 600, 0), px13, 600, 0, ink, 1.0f, 0);
         text_draw(&g_uiCanvas, g.collapsed ? L"Expand" : L"Collapse",
                   L.toggle.x + L.toggle.w * 0.5f - ox,
                   mid_baseline(L.toggle.y + L.toggle.h * 0.5f - oy, px12, 400, 0),
@@ -2005,6 +2119,13 @@ static void activate_widget(int w)
         g.st.scaleV -= 1.6f;
         g.uiDirty = 1;
         break;
+    case W_MODE0:
+    case W_MODE1:
+        g.mode = w - W_MODE0;
+        g.st.scaleV -= 1.6f;
+        build_hint();
+        g.uiDirty = 1;
+        break;
     case W_BG0:
         g.bgKind = BG_POSTER;
         build_background();
@@ -2031,6 +2152,7 @@ static void set_slider_from_x(int id, float x)
     r = L.slTrack[id - W_SLIDER0];
     *v = CLAMPF((x - r.x) / FMAX(r.w, 1.0f), 0.0f, 1.0f);
     *v = floorf(*v * 100.0f + 0.5f) / 100.0f;
+    if (id == W_SLIDER2) g.blurDirty = 1;
     g.uiDirty = 1;
 }
 
@@ -2063,37 +2185,59 @@ static void draw_hint(GLuint targetFbo)
     glDisable(GL_BLEND);
 }
 
-static void blur_scene(float sigma)
+static int g_blurSigmaQ;
+
+static int blur_build(void)
 {
-    float step = FMAX(sigma * 0.45f, 0.5f);
+    float sigma = g.frost * 13.0f * g.dpr;   /* half-res output texels */
+    int doBlur = sigma >= 0.6f;
+    int bw = (g.rw + 1) / 2, bh = (g.rh + 1) / 2;
+    int sigQ = (int)(sigma * 16.0f);
+
+    if (!doBlur) return 0;
+    if (g_blurTex[1] && g_blurW[1] == bw && g_blurH[1] == bh &&
+        !g.blurDirty && sigQ == g_blurSigmaQ)
+        return 1;
+
+    fbo_target(&g_blurTex[0], &g_blurFbo[0], &g_blurW[0], &g_blurH[0], bw, bh);
+    fbo_target(&g_blurTex[1], &g_blurFbo[1], &g_blurW[1], &g_blurH[1], bw, bh);
 
     glUseProgram(g_blurProg);
     glBindVertexArray(g_vaoTri);
-    glUniform2f(g_bRes, (float)g.rw, (float)g.rh);
+    glUniform1i(g_bSrc, 0);
+    glUniform2f(g_bOutRes, (float)bw, (float)bh);
     glUniform1f(g_bSigma, sigma);
     glActiveTexture(GL_TEXTURE0);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_blurFbo[0]);
-    glViewport(0, 0, g.rw, g.rh);
+    glViewport(0, 0, bw, bh);
     glBindTexture(GL_TEXTURE_2D, g_bgTex);
-    glUniform2f(g_bStep, step, 0.0f);
+    glUniform2f(g_bDir, 1.0f / (float)bw, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_blurFbo[1]);
     glBindTexture(GL_TEXTURE_2D, g_blurTex[0]);
-    glUniform2f(g_bStep, 0.0f, step);
+    glUniform2f(g_bDir, 0.0f, 1.0f / (float)bh);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    g.blurDirty = 0;
+    g_blurSigmaQ = sigQ;
+    return 1;
 }
 
-static void render(void)
+static void glass_pass(float cx, float cy, float overlay, int useBlur)
 {
-    GLuint target = g.shotMode ? g_outFbo : 0;
-    float sigma = g.frost * 7.0f * g.dpr;
-    int doBlur = sigma > 0.6f;
+    float minR = g_r0[0];
+    float liftAmt, zoom, glowR;
+    int i;
 
-    if (doBlur) blur_scene(sigma);
+    for (i = 1; i < N_NODES; i++) minR = FMIN(minR, g_r0[i]);
+    liftAmt = FMAX(0.0f, (g.st.scale - 1.0f) / 0.14f);
+    zoom = g.mode ? 1.0f + 0.05f * g.refract + 0.09f * liftAmt
+                  : 1.0f / (1.0f - 0.08f * g.refract);
+    glowR = FMAX(minR * g.st.scale *
+                     (0.35f + 1.3f * (1.0f - expf(-g.st.glowAge * 3.0f))), 1.0f);
 
-    /* pass 1: glass -> sceneTex */
     glBindFramebuffer(GL_FRAMEBUFFER, g_sceneFbo);
     glViewport(0, 0, g.rw, g.rh);
     glUseProgram(g_glassProg);
@@ -2102,21 +2246,35 @@ static void render(void)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_bgTex);
     glUniform1i(g_uBg, 0);
-    glUniform1f(g_uFrostMix, doBlur ? FMIN(1.0f, g.frost * 25.0f) : 0.0f);
+    glUniform1i(g_uBlur, 1);
+    glUniform1f(g_uUseBlur, useBlur ? 1.0f : 0.0f);
     glUniform2f(g_uRes, (float)g.rw, (float)g.rh);
-    glUniform2f(g_uCenter, g.st.x, g.st.y);
+    glUniform2f(g_uCenter, cx, cy);
     glUniform1fv(g_uR, N_NODES, g_radii);
     glUniform1f(g_uRefract, g.refract);
     glUniform1f(g_uDisp, g.disp);
-    glUniform1f(g_uFrost, g.frost);
-    {
-        float minR = g_r0[0];
-        for (int i = 1; i < N_NODES; i++) minR = FMIN(minR, g_r0[i]);
-        glUniform1f(g_uEdge, FMAX(minR * g.st.scale * 0.55f, 1.0f));
-    }
+    glUniform1f(g_uEdge, FMAX(minR * g.st.scale * (g.mode ? 0.4f : 0.55f), 1.0f));
     glUniform1f(g_uDpr, g.dpr);
+    glUniform1f(g_uOverlay, overlay);
+    glUniform1f(g_uMode, (float)g.mode);
+    glUniform1f(g_uZoom, zoom);
+    glUniform1f(g_uLift, g.mode ? liftAmt : 0.0f);
+    glUniform1f(g_uGlow, g.mode ? g.st.glow : 0.0f);
+    glUniform1f(g_uGlowR, glowR);
+    glUniform1f(g_uLightAng, g.st.light);
+    glUniform2f(g_uTouch, -g.ptr.gx, -g.ptr.gy);
+    glUniformMatrix2fv(g_uMinv, 1, GL_FALSE, g.minv);
     glBindVertexArray(g_vaoTri);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void render(void)
+{
+    GLuint target = g.shotMode ? g_outFbo : 0;
+    int useBlur = blur_build();
+
+    /* pass 1: glass -> sceneTex */
+    glass_pass(g.st.x, g.st.y, 0.0f, useBlur);
 
     /* pass 2: sheet + backdrop blur -> target */
     glBindFramebuffer(GL_FRAMEBUFFER, target);
@@ -2220,7 +2378,7 @@ static void run_shot(void)
                 int x = (int)((float)g_tdX0 + (float)(g_tdX1 - g_tdX0) * u);
                 int y = (int)((float)g_tdY0 + (float)(g_tdY1 - g_tdY0) * u);
                 SendMessageW(g.hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, y));
-            } else if (i == dragSteps) {
+            } else if (i == dragSteps && !g_testHold) {
                 SendMessageW(g.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(g_tdX1, g_tdY1));
             }
             step_physics(H_STEP);
@@ -2297,8 +2455,13 @@ static void app_resize(int W, int H)
     layout_update();
     build_background();
     fbo_target(&g_sceneTex, &g_sceneFbo, &g_sceneW, &g_sceneH, g.W, g.H);
-    fbo_target(&g_blurTex[0], &g_blurFbo[0], &g_blurW[0], &g_blurH[0], g.W, g.H);
-    fbo_target(&g_blurTex[1], &g_blurFbo[1], &g_blurW[1], &g_blurH[1], g.W, g.H);
+    glDeleteTextures(2, g_blurTex);
+    glDeleteFramebuffers(2, g_blurFbo);
+    memset(g_blurTex, 0, sizeof(g_blurTex));
+    memset(g_blurFbo, 0, sizeof(g_blurFbo));
+    memset(g_blurW, 0, sizeof(g_blurW));
+    memset(g_blurH, 0, sizeof(g_blurH));
+    g.blurDirty = 1;
     build_hint();
     ui_rebuild();
     glViewport(0, 0, g.W, g.H);
@@ -2329,8 +2492,13 @@ static void overlay_alloc(int w, int h)
     g.rw = w;
     g.rh = h;
     fbo_target(&g_sceneTex, &g_sceneFbo, &g_sceneW, &g_sceneH, w, h);
-    fbo_target(&g_blurTex[0], &g_blurFbo[0], &g_blurW[0], &g_blurH[0], w, h);
-    fbo_target(&g_blurTex[1], &g_blurFbo[1], &g_blurW[1], &g_blurH[1], w, h);
+    glDeleteTextures(2, g_blurTex);
+    glDeleteFramebuffers(2, g_blurFbo);
+    memset(g_blurTex, 0, sizeof(g_blurTex));
+    memset(g_blurFbo, 0, sizeof(g_blurFbo));
+    memset(g_blurW, 0, sizeof(g_blurW));
+    memset(g_blurH, 0, sizeof(g_blurH));
+    g.blurDirty = 1;
     canvas_init(&g_capCanvas, w, h, g.hdc);
     canvas_init(&g_layCanvas, w, h, g.hdc);
     glViewport(0, 0, w, h);
@@ -2353,33 +2521,8 @@ static void overlay_capture(void)
 
 static void overlay_render(void)
 {
-    float minR = g_r0[0];
-    float sigma = g.frost * 7.0f * g.dpr;
-    int doBlur = sigma > 0.6f;
-
-    for (int i = 1; i < N_NODES; i++) minR = FMIN(minR, g_r0[i]);
-    if (doBlur) blur_scene(sigma);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, g_sceneFbo);
-    glViewport(0, 0, g.rw, g.rh);
-    glUseProgram(g_glassProg);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, g_blurTex[1]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, g_bgTex);
-    glUniform1i(g_uBg, 0);
-    glUniform1f(g_uFrostMix, doBlur ? FMIN(1.0f, g.frost * 25.0f) : 0.0f);
-    glUniform2f(g_uRes, (float)g.rw, (float)g.rh);
-    glUniform2f(g_uCenter, g.st.x - (float)g.ox, g.st.y - (float)g.oy);
-    glUniform1fv(g_uR, N_NODES, g_radii);
-    glUniform1f(g_uRefract, g.refract);
-    glUniform1f(g_uDisp, g.disp);
-    glUniform1f(g_uFrost, g.frost);
-    glUniform1f(g_uEdge, FMAX(minR * g.st.scale * 0.55f, 1.0f));
-    glUniform1f(g_uDpr, g.dpr);
-    glUniform1f(g_uOverlay, 1.0f);
-    glBindVertexArray(g_vaoTri);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    int useBlur = blur_build();
+    glass_pass(g.st.x - (float)g.ox, g.st.y - (float)g.oy, 1.0f, useBlur);
 }
 
 /* 预乘 alpha 后交给 DWM 合成 */
@@ -2876,7 +3019,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g.ptr.y = (float)pt.y;
                     g.ptr.gx = g.st.x - (float)pt.x;
                     g.ptr.gy = g.st.y - (float)pt.y;
-                    g.st.scaleV -= 0.6f;
+                    g.st.pressed = 1;
+                    g.st.glowAge = 0.0f;
                     SetCapture(hwnd);
                     SetFocus(hwnd);
                     logf_("overlay drag start at (%.0f,%.0f) st=(%.0f,%.0f)\n",
@@ -2908,7 +3052,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g.ptr.dragging = 1;
                 g.ptr.gx = g.st.x - x;
                 g.ptr.gy = g.st.y - y;
-                g.st.scaleV -= 0.6f;
+                g.st.pressed = 1;
+                g.st.glowAge = 0.0f;
                 SetCapture(hwnd);
                 if (g.hintVisible) {
                     g.hintVisible = 0;
@@ -2924,6 +3069,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g.overlay) {
             if (g.ptr.dragging) {
                 g.ptr.dragging = 0;
+                g.st.pressed = 0;
                 ReleaseCapture();
                 update_cursor();
             }
@@ -2937,6 +3083,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (g.ptr.dragging) {
             g.ptr.dragging = 0;
+            g.st.pressed = 0;
             ReleaseCapture();
             update_cursor();
             return 0;
@@ -3055,6 +3202,9 @@ static void parse_args(void)
             if (!wcscmp(v, L"pill") || !wcscmp(v, L"1")) g.shape = 1;
             else if (!wcscmp(v, L"squircle") || !wcscmp(v, L"2")) g.shape = 2;
             else g.shape = 0;
+        } else if (!wcscmp(a, L"--mode") && i + 1 < argc) {
+            const wchar_t *v = argv[++i];
+            g.mode = (!wcscmp(v, L"jelly") || !wcscmp(v, L"0")) ? 0 : 1;
         } else if (!wcscmp(a, L"--bg") && i + 1 < argc) {
             const wchar_t *v = argv[++i];
             if (!wcscmp(v, L"grid") || !wcscmp(v, L"1")) g.bgKind = BG_GRID;
@@ -3066,6 +3216,11 @@ static void parse_args(void)
             parse_values(argv[++i]);
         } else if (!wcscmp(a, L"--click") && i + 1 < argc) {
             if (swscanf(argv[++i], L"%d,%d", &g_tcX, &g_tcY) == 2) g_testClick = 1;
+        } else if (!wcscmp(a, L"--hold") && i + 1 < argc) {
+            if (swscanf(argv[++i], L"%d,%d,%d,%d", &g_tdX0, &g_tdY0, &g_tdX1, &g_tdY1) == 4) {
+                g_testDrag = 1;
+                g_testHold = 1;
+            }
         } else if (!wcscmp(a, L"--drag") && i + 1 < argc) {
             if (swscanf(argv[++i], L"%d,%d,%d,%d", &g_tdX0, &g_tdY0, &g_tdX1, &g_tdY1) == 4)
                 g_testDrag = 1;
@@ -3078,7 +3233,8 @@ static void parse_args(void)
             MessageBoxW(NULL,
                         L"Vitreous [--shot out.bmp] [--size 1200x800] [--ms 600]\n"
                         L"  [--dpr 1.5] [--shape circle|pill|squircle|0|1|2]\n"
-                        L"  [--bg poster|grid|image|0|1|2] [--image PATH] [--collapse]\n"
+                        L"  [--bg poster|grid|image|0|1|2] [--mode jelly|apple|0|1]\n"
+                        L"  [--image PATH] [--collapse]\n"
                         L"  [--values r,d,f,j] [--click x,y] [--drag x0,y0,x1,y1] [--desktop] [--log]\n"
                         L"  desktop mode: floating panel + ball on the live desktop\n"
                         L"                1/2/3 switch shape, Esc or right-click quits",
@@ -3114,11 +3270,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     g.inst = hInst;
     g.running = 1;
-    g.shape = 0;
+    g.shape = 1;
+    g.mode = 1;
     g.bgKind = BG_POSTER;
     g.refract = 0.60f;
-    g.disp = 0.35f;
-    g.frost = 0.10f;
+    g.disp = 0.25f;
+    g.frost = 0.00f;
     g.jelly = 0.70f;
     g.st.scale = 0.60f;
     g.hintVisible = 1;
